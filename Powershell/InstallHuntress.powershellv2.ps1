@@ -528,6 +528,18 @@ function Confirm-ServiceRunning ($service) {
     return $false
 }
 
+# Find the Huntress Agent's Add/Remove Programs (uninstall) registry entries. Older uninstallers could leave these behind.
+# Only matches the agent's own entry - Rio is an MSI, and deleting its uninstall key would orphan it in Windows Installer.
+function Get-AgentUninstallEntries {
+    $uninstallKeys = @(
+        "HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\*",
+        "HKLM:\SOFTWARE\Wow6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*"
+    )
+    Get-ItemProperty $uninstallKeys -ErrorAction SilentlyContinue |
+        Where-Object { $_.psobject.Properties["DisplayName"] } |
+        Where-Object { $_.DisplayName -like "Huntress Agent*" }
+}
+
 # Stop the Agent and Updater services
 function StopHuntressServices {
     logger "Stopping Huntress services..."
@@ -688,6 +700,7 @@ function Test-Installation {
 
     # Watch for HuntressAgent.log, checking every 1/4 second until 10 seconds elapsed, if found grab the last 8 lines
     $didAgentRegister = $false
+    $linesFromLog = $null
     for ($i = 0; $i -le 40; $i++) {
         if (Test-Path "$($HuntressDirectory)\HuntressAgent.log") {
             $linesFromLog = Get-Content "$($HuntressDirectory)\HuntressAgent.log" | Select-Object -last 8
@@ -879,6 +892,7 @@ function getAgentPath {
 
 # attempt to run a process and log the results AB
 function runProcess ($process, $flags, $name){
+    $proc = $null
     try {
         $proc = Start-Process $process $flags -PassThru
         Wait-Process -Timeout $timeout -ErrorAction Stop -InputObject $proc
@@ -970,6 +984,16 @@ function uninstallHuntress {
         logger "Manually deleted Huntress registry keys"
     } else {
         logger "No registry keys found, uninstallation complete"
+    }
+
+    # look for leftover Add/Remove Programs entries, if found then delete. Leave them if the agent is still present (e.g. uninstall blocked by Tamper Protection)
+    if (Test-Path $exeAgentPath) {
+        logger "HuntressAgent.exe still present, uninstall incomplete. Leaving the Add/Remove Programs entry in place."
+    } else {
+        foreach ($entry in Get-AgentUninstallEntries) {
+            Remove-Item -LiteralPath $entry.PSPath -Recurse -Force -ErrorAction SilentlyContinue
+            logger "Manually deleted leftover uninstall registry entry: $($entry.PSChildName)"
+        }
     }
 
     # if Huntress services still exist, then delete
@@ -1370,13 +1394,21 @@ function main () {
         StopHuntressServices
     } else {
         logger "Checking for HuntressAgent install..."
-        $agentPath = getAgentPath
-        if ( (Test-Path $agentPath) -eq $true) {
-            $assetCount = (Get-ChildItem -Path $agentPath -File | Measure-Object).count
-            # to avoid issues with a single file blocking installs, only exit script if multiple files are found and script not run with -reregister or -reinstall
-            if ($assetCount -gt 1) {
-              copyLogAndExit -throwError "The Huntress Agent is already installed in $agentPath. Exiting with no changes. Suggest using -reregister or -reinstall flags. Asset count = $assetCount"
-            }
+        $agentPath           = getAgentPath
+        # Logs and state files often survive a failed uninstall, so only the executable plus the service counts as installed
+        $agentExeFound       = Test-Path (Join-Path $agentPath "HuntressAgent.exe")
+        $updaterExeFound     = Test-Path (Join-Path $agentPath "HuntressUpdater.exe")
+        $agentServiceFound   = Confirm-ServiceExists($HuntressAgentServiceName)
+        $updaterServiceFound = Confirm-ServiceExists($HuntressUpdaterServiceName)
+        $huntressProcesses   = @(Get-Process -Name "HuntressAgent", "HuntressUpdater", "HuntressRio", "hUpdate", "HuntressInstaller" -ErrorAction SilentlyContinue)
+        logger "Install state: HuntressAgent.exe=$agentExeFound, HuntressUpdater.exe=$updaterExeFound, HuntressAgent service=$agentServiceFound, HuntressUpdater service=$updaterServiceFound, Huntress processes running=$($huntressProcesses.Count)"
+        if ($agentExeFound -and $agentServiceFound) {
+            copyLogAndExit -throwError "The Huntress Agent is already installed in $agentPath. Exiting with no changes. Suggest using -reregister or -reinstall flags."
+        } elseif ($agentServiceFound -or $updaterServiceFound -or ($huntressProcesses.Count -gt 0)) {
+            # A service or process without a complete install may be an update or install in progress, or files quarantined by AV. Don't touch it without a flag.
+            copyLogAndExit -throwError "Partial Huntress install detected in $agentPath. Exiting with no changes. If no install or update is in progress, rerun with the -reinstall flag along with your account and organization keys."
+        } elseif ($agentExeFound -or $updaterExeFound) {
+            logger "Leftover Huntress files found with no Huntress services or processes, likely from an incomplete removal. Installing over them."
         }
     }
 
