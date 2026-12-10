@@ -104,25 +104,28 @@ get_user_creds() {
 
 # download latest Huntress package from S3
 download_latest() {
+  local dl_exit=0
   status_code="0"
   # If neither wget or curl exists on the system, then we fail at the previous validation step
   if [ "$CURL_INSTALLED" = true ]; then
     status_code=$(curl -f -L -o "${HUNTRESS_PKG}" -w "%{http_code}" \
-      "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}")
+      "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}") || dl_exit=$?
   else
     status_code=$(wget -S -O "${HUNTRESS_PKG}" "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}" 2>&1 |
-      grep "HTTP/" | awk '{print $2}')
+      awk '/^[[:space:]]*HTTP\/[0-9.]+/{code=$2} END{print code}') || dl_exit=$?
   fi
 
-  if [ $? != 0 ]; then
+  if [ "$dl_exit" -ne 0 ]; then
     if [ "$status_code" = "400" ]; then
       die "Account Key not valid."
     elif [ "$status_code" = "404" ]; then
       die "File not found on S3."
     elif [ "$status_code" = "409" ]; then
       die "Linux EDR support has not been enabled for this account."
+    else
+      die "File download failed (exit code: ${dl_exit}, HTTP status: ${status_code:-unknown})."
     fi
-  elif ! [ -f "$HUNTRESS_PKG" ]; then
+  elif ! [ -s "$HUNTRESS_PKG" ]; then
     die "File download failed."
   fi
 }
