@@ -989,10 +989,17 @@ function uninstallHuntress {
     # look for leftover Add/Remove Programs entries, if found then delete. Leave them if the agent is still present (e.g. uninstall blocked by Tamper Protection)
     if (Test-Path $exeAgentPath) {
         logger "HuntressAgent.exe still present, uninstall incomplete. Leaving the Add/Remove Programs entry in place."
+    } elseif ( ($PowerShellArch -eq $X86) -and ($WindowsArchitecture -eq $X64) ) {
+        # 32bit PowerShell is redirected to Wow6432Node and can't see the agent's 64bit uninstall entry
+        logger "WARNING: Can't clean up Add/Remove Programs entries due to 32bit PowerShell on 64bit host. Run PowerShell in 64 bit mode"
     } else {
         foreach ($entry in Get-AgentUninstallEntries) {
             Remove-Item -LiteralPath $entry.PSPath -Recurse -Force -ErrorAction SilentlyContinue
-            logger "Manually deleted leftover uninstall registry entry: $($entry.PSChildName)"
+            if (Test-Path -LiteralPath $entry.PSPath) {
+                logger "WARNING: Unable to delete leftover uninstall registry entry: $($entry.PSChildName)"
+            } else {
+                logger "Manually deleted leftover uninstall registry entry: $($entry.PSChildName)"
+            }
         }
     }
 
