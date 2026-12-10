@@ -73,8 +73,8 @@ log_info() {
 
 die() {
   log_info "[x] $*"
-  #exit 1
   kill -INT $$
+  exit 1
 }
 
 # get user configuration
