@@ -11,7 +11,8 @@ logger() {
 dd=$(date "+%Y%m%d-%H%M%S")
 version_date="March 28, 2025"
 version="1.0"
-log_file="/tmp/overrides_parser.log"
+log_file=$(mktemp /tmp/overrides_parser.XXXXXXXXXX) || { echo "Failed to create a temp log file, exiting..."; exit 1; }
+trap 'chmod 644 "$log_file"; mv -f "$log_file" /tmp/overrides_parser.log' EXIT
 
 logger "Script last updated $version_date"
 

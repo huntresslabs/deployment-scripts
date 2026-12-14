@@ -61,8 +61,9 @@ install_system_extension=true
 ## Do not modify anything below this line
 ##############################################################################
 dd=$(date "+%Y%m%d-%H%M%S")
-log_file="/tmp/HuntressInstaller.log"
-install_script="/tmp/HuntressMacInstall.sh"
+work_dir=$(mktemp -d /tmp/huntress.XXXXXXXXXX) || { echo "Failed to create a temp directory, exiting..."; exit 1; }
+log_file="$work_dir/HuntressInstaller.log"
+install_script="$work_dir/HuntressMacInstall.sh"
 invalid_key="Invalid account secret key"
 pattern="[a-f0-9]{32}"
 rmm="Syncro macOS deployment component"
@@ -74,16 +75,22 @@ logger() {
     echo "$dd -- $*" >> $log_file;
 }
 
+# Publish the log to /tmp/HuntressInstaller.log and remove the work dir.
+cleanup() {
+    local exitCode="$?"
+    if [ -f "$log_file" ]; then
+        chmod 644 "$log_file"
+        mv -f "$log_file" /tmp/HuntressInstaller.log
+    fi
+    rm -rf "$work_dir"
+    exit "$exitCode"
+}
+trap cleanup EXIT
+
 # Check for root
 if [ $EUID -ne 0 ]; then
     logger "This script must be run as root, exiting..."
     exit 1
-fi
-
-# Clean up any old installer scripts.
-if [ -f "$install_script" ]; then
-    logger "Installer file present in /tmp; deleting."
-    rm -f "$install_script"
 fi
 
 ##
