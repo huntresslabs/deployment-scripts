@@ -65,9 +65,10 @@ scriptVersion="April 15, 2025"
 
 version="1.1 - $scriptVersion"
 dd=$(date "+%Y-%m-%d  %H:%M:%S")
-log_file="/tmp/HuntressInstaller.log"
+work_dir=$(mktemp -d /tmp/huntress.XXXXXXXXXX) || { echo "Failed to create a temp directory, exiting..."; exit 1; }
+log_file="$work_dir/HuntressInstaller.log"
 log_file_location="/Users/Shared/"
-install_script="/tmp/HuntressMacInstall.sh"
+install_script="$work_dir/HuntressMacInstall.sh"
 invalid_key="Invalid account secret key"
 pattern="[a-f0-9]{32}"
 
@@ -77,18 +78,26 @@ logger() {
     echo "$dd -- $*" >> $log_file;
 }
 
-# Copies the log from a temp location to /users/shared/  and exits with the given code 
-# Using this folder as /tmp/ is wiped on reboot, Huntress folders are protected by TP, and because any user should have access to this folder
+# Copies the log to /Users/Shared/ and /tmp/, removes the work dir, and exits with the given code
+# Using /Users/Shared as /tmp/ is wiped on reboot, Huntress folders are protected by TP, and because any user should have access to this folder
 copyLog() {
     # capture exit command for script finish-up
     local exitCode="$?"
-    if [ -d $log_file_location ]; then
-        logger "Copying log file to /Users/Shared/"
-        cp "$log_file" "${log_file_location}/HuntressInstaller.log"    
-    fi
+    local shared_tmp
     if [ $exitCode -ne "0" ]; then
         logger "Exit with error, please send ${log_file_location}HuntressInstaller.log to support."
     fi
+    if [ -f "$log_file" ]; then
+        chmod 644 "$log_file"
+        if [ -d $log_file_location ]; then
+            logger "Copying log file to /Users/Shared/"
+            if shared_tmp=$(mktemp "${log_file_location}.HuntressInstaller.XXXXXXXXXX"); then
+                cat "$log_file" > "$shared_tmp" && chmod 644 "$shared_tmp" && mv -f "$shared_tmp" "${log_file_location}HuntressInstaller.log" || rm -f "$shared_tmp"
+            fi
+        fi
+        mv -f "$log_file" /tmp/HuntressInstaller.log
+    fi
+    rm -rf "$work_dir"
     exit "$exitCode"
 }
 trap copyLog EXIT
@@ -106,12 +115,6 @@ logger "Huntress install script last updated $scriptVersion"
 if [ $EUID -ne 0 ]; then
     logger "This script must be run as root, exiting..."
     exit 1
-fi
-
-# Clean up any old installer scripts.
-if [ -f "$install_script" ]; then
-    logger "Installer file present in /tmp; deleting."
-    rm -f "$install_script"
 fi
 
 ##
