@@ -1,10 +1,19 @@
-#!/usr/bin/env bash
+#!/bin/bash -p
 # Copyright 2025 Huntress Labs, Inc. All rights reserved.
 #
 # Unauthorized copying of this file, via any medium is strictly prohibited
 # without the express written consent of Huntress Labs, Inc.
 
 set -euo pipefail
+
+# fixed PATH
+PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+export PATH
+
+unset BASH_ENV ENV
+
+# private files by default
+umask 077
 
 declare ACCOUNT_KEY=
 declare ORG_KEY=
@@ -19,8 +28,12 @@ declare ARCH=
 declare SCRIPT_VERSION=0.0.1
 declare CURL_INSTALLED=
 declare WGET_INSTALLED=
+declare key=
 
-readonly HUNTRESS_PKG=/tmp/HuntressAgentPackage
+# set by make_staging_dir at runtime
+declare STAGING_DIR=
+declare HUNTRESS_PKG=
+
 # services
 readonly huntress_agent_service=huntress-agent
 readonly huntress_updater_service=huntress-updater
@@ -59,7 +72,6 @@ Usage: $0 [options...] --account_key <account_key> --organization_key <organizat
 -a, --account_key      <account_key>      The account key to use for this agent install
 -o, --organization_key <organization_key> The org key to use for this agent install
 -t, --tags             <tags>             A comma-separated list of agent tags
--v, --verbose                             Print info during install
     --batch_only                          Do not prompt the user for missing info
 -h, --help                                Print this message
 EOF
@@ -71,10 +83,24 @@ log_info() {
   echo "$ts $*"
 }
 
+# not for use inside $()
 die() {
   log_info "[x] $*"
-  #exit 1
-  kill -INT $$
+  exit 1
+}
+
+# remove staged package on exit
+cleanup() {
+  if [ -d "$STAGING_DIR" ]; then
+    rm -rf "$STAGING_DIR"
+  fi
+}
+
+# private staging dir
+make_staging_dir() {
+  STAGING_DIR=$(mktemp -d /tmp/huntress-install.XXXXXXXXXX) ||
+    die "Failed to create a staging directory for the package"
+  HUNTRESS_PKG="${STAGING_DIR}/HuntressAgentPackage"
 }
 
 # get user configuration
@@ -95,34 +121,41 @@ get_user_creds() {
 
   # account key and organization key are required
   if [[ -z $ACCOUNT_KEY || -z $ORG_KEY ]]; then
-    echo Error: --account_key and --organization_key are both required
-    echo
-    usage
+    echo "Error: --account_key and --organization_key are both required" >&2
+    echo >&2
+    usage >&2
     exit 1
   fi
 }
 
 # download latest Huntress package from S3
 download_latest() {
-  status_code="0"
+  local status_code="0"
+  local rc=0
+
+  # `|| rc=$?` keeps set -e from exiting before the status check below
   # If neither wget or curl exists on the system, then we fail at the previous validation step
   if [ "$CURL_INSTALLED" = true ]; then
     status_code=$(curl -f -L -o "${HUNTRESS_PKG}" -w "%{http_code}" \
-      "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}")
+      "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}") || rc=$?
   else
+    # last HTTP status line from -S headers (end of any redirect chain)
     status_code=$(wget -S -O "${HUNTRESS_PKG}" "${PORTAL_URL}/download/linux/${ACCOUNT_KEY}?arch=${ARCH}" 2>&1 |
-      grep "HTTP/" | awk '{print $2}')
+      awk '/^[[:space:]]*HTTP\//{ code = $2 } END { print code }') || rc=$?
   fi
 
-  if [ $? != 0 ]; then
-    if [ "$status_code" = "400" ]; then
-      die "Account Key not valid."
-    elif [ "$status_code" = "404" ]; then
-      die "File not found on S3."
-    elif [ "$status_code" = "409" ]; then
-      die "Linux EDR support has not been enabled for this account."
-    fi
-  elif ! [ -f "$HUNTRESS_PKG" ]; then
+  if [ "$rc" -ne 0 ]; then
+    case "$status_code" in
+    400) die "Account Key not valid." ;;
+    404) die "File not found on S3." ;;
+    409) die "Linux EDR support has not been enabled for this account." ;;
+    # no HTTP response: "" from wget, 000 from curl
+    "" | 000) die "Download failed: no HTTP response (exit code ${rc}). Check network connectivity and --portal_url." ;;
+    *) die "Download failed with status ${status_code}" ;;
+    esac
+  fi
+
+  if ! [ -s "$HUNTRESS_PKG" ]; then
     die "File download failed."
   fi
 }
@@ -158,23 +191,31 @@ validate_package() {
   fi
 }
 
+# confirm a URL is reachable, or die
+# call after validate_requirements
+test_url() {
+  local exit_code=0
+
+  # use curl if installed
+  if [ "$CURL_INSTALLED" = true ]; then
+    if curl -s -o /dev/null "$1"; then
+      return 0 # success
+    fi
+  elif [ "$WGET_INSTALLED" = true ]; then
+    wget --spider --quiet "$1" || exit_code=$?
+
+    # return code 8 connection succeeded, but the server returned a non-200 status
+    if [ "$exit_code" -eq 0 ] || [ "$exit_code" -eq 8 ]; then
+      return 0 # success
+    fi
+  fi
+
+  die "CONNECTION FAILURE: Unable to reach $1"
+}
+
 # Check minimum requirements
 validate_requirements() {
   log_info "[+] Validating requirements"
-
-  # Kernel version must be 5.14 or higher, or 4.18 for RHEL-compatible distros
-  version_check() {
-    os_release_id=$(grep '^ID=' /etc/os-release | cut -d'=' -f2| tr -d \")
-    allowed_418=("rhel cloudlinux")
-    if [[ " ${allowed_418[*]} " =~ [[:space:]]${os_release_id}[[:space:]] ]]; then
-      return "$(uname -r | awk -F '.' '{ if ($1 < 4) { print 1; } else if ($1 == 4) { if ($2 < 18) { print 1; } else { print 0; } } else { print 0; } }')"
-    else
-      return "$(uname -r | awk -F '.' '{ if ($1 < 5) { print 1; } else if ($1 == 5) { if ($2 < 14) { print 1; } else { print 0; } } else { print 0; } }')"
-    fi
-  }
-  if ! version_check; then
-    die "REQUIREMENT FAILURE: Huntress requires a Linux kernel version of 5.14 or higher (4.18 or higher for RHEL-compatible distros)"
-  fi
 
   # Systemd
   if [ "$(ps -p 1 -o comm=)" != "systemd" ]; then
@@ -184,10 +225,10 @@ validate_requirements() {
   # Curl or wget
   CURL_INSTALLED=false
   WGET_INSTALLED=false
-  if [ "$(which curl)" ]; then
+  if command -v curl >/dev/null 2>&1; then
     CURL_INSTALLED=true
   fi
-  if [ "$(which wget)" ]; then
+  if command -v wget >/dev/null 2>&1; then
     WGET_INSTALLED=true
   fi
   if [ "$CURL_INSTALLED" = false ] && [ "$WGET_INSTALLED" = false ]; then
@@ -195,32 +236,14 @@ validate_requirements() {
   fi
 
   # tar
-  TAR_INSTALLED=false
-  if [ "$(which tar)" ]; then
-    TAR_INSTALLED=true
-  fi
-  if [ "$TAR_INSTALLED" = false ]; then
+  if ! command -v tar >/dev/null 2>&1; then
     die "REQUIREMENT FAILURE: tar needs to be installed"
   fi
 
-  test_url() {
-    # use curl if installed
-    if [ "$CURL_INSTALLED" = true ]; then
-      if curl -s -o /dev/null "$1"; then
-        return 0 # success
-      fi
-    elif [ "$WGET_INSTALLED" = true ]; then
-      exit_code=0
-      wget --spider --quiet "$1" || exit_code=$?
-
-      # return code 8 connection succeeded, but the server returned a non-200 status
-      if [ "$exit_code" -eq 0 ] || [ "$exit_code" -eq 8 ]; then
-        return 0 # success
-      fi
-    fi
-
-    die "CONNECTION FAILURE: Unable to reach $1"
-  }
+  # timeout (coreutils)
+  if ! command -v timeout >/dev/null 2>&1; then
+    die "REQUIREMENT FAILURE: timeout (coreutils) needs to be installed"
+  fi
 
   test_url "https://huntress.io"
   test_url "https://s3.amazonaws.com"
@@ -239,8 +262,12 @@ install_pkg() {
     -organization-key "${ORG_KEY}" \
     -tags "${TAGS}" \
     -api-url "${API_URL}" \
-    -eetee-url "${EETEE_URL}" || die "Configuration Failed."
+    -eetee-url "${EETEE_URL}" || die "Configuration Failed"
   log_info "[+] Configured agent with given settings"
+
+  # register the agent
+  log_info "[+] Registering Huntress Agent"
+  timeout 300 $huntress_agent register || die "Failed to register agent"
 
   # install the services
   log_info "[+] Installing Huntress Services"
@@ -266,16 +293,17 @@ while [[ $# -gt 0 ]]; do
   key="$1"
 
   case $key in
-  -a | --account_key)
+  # multi-word flags accept _ and - spellings; _ is the documented form
+  -a | --account_key | --account-key)
     ACCOUNT_KEY="$2"
     shift
     shift
     ;;
-  --batch_only)
+  --batch_only | --batch-only)
     INTERACTIVE=0
     shift
     ;;
-  -o | --organization_key)
+  -o | --organization_key | --organization-key)
     ORG_KEY="$2"
     shift
     shift
@@ -290,7 +318,7 @@ while [[ $# -gt 0 ]]; do
     exit
     ;;
   # these are more or less hidden options. Only used for debugging
-  -f | --package-file)
+  -f | --package_file | --package-file)
     PACKAGE_FILE="$2"
     shift
     shift
@@ -320,9 +348,23 @@ done
 set -- "${ARGS[@]}"
 
 log_info " ---- Installing Huntress EDR for Linux | script version: ${SCRIPT_VERSION} ---- "
+
+# signals exit normally so cleanup always runs. exit codes:
+#   0    success
+#   1    install failure
+#   129  HUP  — terminal/SSH disconnect
+#   130  INT  — Ctrl+C
+#   143  TERM — killed
+trap cleanup EXIT
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
 get_host_info
 validate_requirements
-validate_package
+make_staging_dir
+# must precede validate_package
 get_user_creds
+validate_package
 install_pkg
 log_info " ---- Finished Installing Huntress EDR for Linux | script version: ${SCRIPT_VERSION} ---- "

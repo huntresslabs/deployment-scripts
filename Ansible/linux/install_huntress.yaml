@@ -1,7 +1,6 @@
 - name: Install Huntress
   hosts: all
   vars:
-    temp_install_dir: /tmp/huntress
     cmd_args:
   become: true
   tasks:
@@ -31,24 +30,28 @@
     - name: Show command line
       ansible.builtin.debug:
         msg: "{{ cmd_args }}"
-    - name: Create temp download/install location
-      ansible.builtin.file:
-        state: directory
-        mode: '0700'
-        path: "{{ temp_install_dir }}"
-    - name: Download install script
-      ansible.builtin.get_url:
-        url: https://huntresscdn.com/huntress-installers/linux/huntress-linux-install.sh
-        dest: "{{ temp_install_dir }}"
-        mode: '0700'
-    - name: Run install script
-      ansible.builtin.command:
-        cmd: "{{ temp_install_dir }}/huntress-linux-install.sh {{ cmd_args }}"
-      register:
-        install_results
-      changed_when:
-        install_results.rc == 0
-    - name: Remove temp download/install location
-      ansible.builtin.file:
-        state: absent
-        path: "{{ temp_install_dir }}"
+    - name: Install from a private temp directory
+      block:
+        - name: Create temp download/install location
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: huntress.
+          register: temp_install_dir
+        - name: Download install script
+          ansible.builtin.get_url:
+            url: https://huntresscdn.com/huntress-installers/linux/huntress-linux-install.sh
+            dest: "{{ temp_install_dir.path }}/huntress-linux-install.sh"
+            mode: '0700'
+        - name: Run install script
+          ansible.builtin.command:
+            cmd: "{{ temp_install_dir.path }}/huntress-linux-install.sh {{ cmd_args }}"
+          register:
+            install_results
+          changed_when:
+            install_results.rc == 0
+      always:
+        - name: Remove temp download/install location
+          ansible.builtin.file:
+            state: absent
+            path: "{{ temp_install_dir.path }}"
+          when: temp_install_dir.path is defined
