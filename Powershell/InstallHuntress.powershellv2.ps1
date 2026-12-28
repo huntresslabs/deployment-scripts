@@ -265,6 +265,7 @@ function getLocalJSON {
         if ($lastWrite -gt ((Get-Date).AddDays(-14))) {
             logger "Using local URLdata.json from $lastWrite for network testing.`n"
             getJSON $netDataObject
+            return
         } else {
             logger "Local URLdata.json is stale, attempting to retrieve new data."
         }
@@ -275,6 +276,7 @@ function getLocalJSON {
             logger "Using alt URLdata.json (env:temp) from $lastWrite for network testing.`n"
             $netDataObject.localJSON = $netDataObject.altJSON
             getJSON $netDataObject
+            return
         } else {
             logger "Alternate URLdata.json (env:temp) is stale, attempting to retrieve new data."
         }
@@ -294,7 +296,7 @@ function getLocalJSON {
         logger "WARNING: Unable to find a writeable directory. Provide a user-writeable common directory using the hard coded variable"
         logger "'alternateLocalJSONFile' (in user modified variables section towards the top of this script, roughly line 73)"
         logger "Exiting..."
-        copyLogAndExit
+        copyLogAndExit -throwError "Unable to find a writeable directory for URLdata.json - $($netDataObject.localJSON) and env:temp"
     }
 }
 
