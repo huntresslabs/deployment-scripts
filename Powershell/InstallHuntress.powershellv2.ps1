@@ -31,7 +31,8 @@ param (
   [string]$tags,
   [switch]$reregister,
   [switch]$reinstall,
-  [switch]$uninstall
+  [switch]$uninstall,
+  [switch]$nonettest
 )
 
 ##############################################################################################################
@@ -53,7 +54,7 @@ $TagsKey = "__TAGS__"
 
 # These are used by the Huntress support team when troubleshooting. 
 # It's suggested to change $ScriptType to be the name of your automation system deploying this.
-$ScriptVersion = "Version 2, major revision 11, 2026 Nov 20"
+$ScriptVersion = "Version 2, major revision 11, 2026 Dec 28"
 $ScriptType = "PowerShell"
 
 # Set to "Continue" to enable verbose logging. "SilentlyContinue" is default
@@ -68,8 +69,8 @@ $timeout         = 120         # number of seconds to wait before continuing the
 # This can vary based on several factors including process creation rate, if EDR is installed or not, as well as number of users in the c:\users folder
 $estimatedSpaceNeeded = 200111222
 
-# If you'd like to use a local JSON file in a specified location, uncomment the below line and change the location if needed
-# $alternateLocalJSONFile = "$env:temp\URLdata.json"
+# If you'd like to use a local JSON file in a specified location, uncomment the below line and change the location if needed (file will be URLdata.json)
+# $alternateLocalJSONFile = "$env:temp"
 
 ##############################################################################
 ##              Do not modify anything below this line
@@ -90,12 +91,15 @@ $HuntressEDRServiceName     = "HuntressRio"
 $Vendor                     = "Huntress"
 $HuntressSignerNames        = @("Huntress Labs Incorporated", "Huntress Labs Inc.")
 $ScriptInfoName             = "HuntressPoShInstaller.json"
+$localJSONLocation          = Join-Path $(Split-Path -Parent -Path $MyInvocation.MyCommand.Definition) "URLdata.json"
+
+# Use user override for network testing JSON file, if the override exists (user modified variables section above)
+# Note: $localJSONPath = standard location, $alternateLocalJSONFile = user override, $netDataObject.altJSON = failover
+if ($null -ne $alternateLocalJSONFile) {
+    $localJSONLocation = "$($alternateLocalJSONFile)\URLdata.json"
+}
 
 # Setup custom object for network testing
-$localJSONLocation = Join-Path $(Split-Path -Parent -Path $MyInvocation.MyCommand.Definition) "URLdata.json"
-if ($null -ne $alternateLocalJSONFile) {
-    $localJSONLocation = $alternateLocalJSONFile
-}
 $testURLs      = @()
 $certData      = @()
 $netDataObject = New-Object -TypeName PSObject -Property @{
@@ -226,42 +230,73 @@ function certFail {
     
 }
 
-# If the local JSON file exists and was modified less than 14 days ago, skip downloading from github
+function isDirWriteable {
+    param (
+        [Parameter(Mandatory = $true)]
+        [string]$Path
+    )
+
+    # Verify the path exists and is a directory
+    if (-not (Test-Path -Path $Path -PathType Container)) {
+        return $false
+    }
+
+    # Generate a unique temporary file path
+    $testFile = Join-Path -Path $Path -ChildPath ([System.IO.Path]::GetRandomFileName())
+
+    try {
+        [System.IO.File]::OpenWrite($testFile).Close()
+        [System.IO.File]::Delete($testFile)
+        return $true
+    }
+    catch {
+        return $false
+    }
+}
+
+# If the JSON file exists and was modified less than 14 days ago, skip downloading from github
+# Note: $localJSONPath = standard location, $alternateLocalJSONFile = user override, $netDataObject.altJSON = failover
 function getLocalJSON {
     param ( [PSObject]$netDataObject )
 
-    # try to use local JSON first
+    # test if local JSON is new enough (note this uses user override $alternateLocalJSONFile _if_ it was provided)
     if (Test-Path -Path $netDataObject.localJSON) {
         $lastWrite = (Get-Item $netDataObject.localJSON).LastWriteTime
         if ($lastWrite -gt ((Get-Date).AddDays(-14))) {
             logger "Using local URLdata.json from $lastWrite for network testing.`n"
             getJSON $netDataObject
+            return
         } else {
-            logger "$($netDataObject.localJSON) is stale, downloading new version from github for network testing"
-            getJSON $netDataObject -downloadFromGithub
+            logger "Local URLdata.json is stale, attempting to retrieve new data."
         }
-    # try to use alternate JSON location next
+    # test if alt JSON is new enough ($env:temp)
     } elseif (Test-Path -Path $netDataObject.altJSON) {
-        $netDataObject.localJSON = $netDataObject.altJSON
-        $lastWrite = (Get-Item $netDataObject.localJSON).LastWriteTime
+        $lastWrite = (Get-Item $netDataObject.altJSON).LastWriteTime
         if ($lastWrite -gt ((Get-Date).AddDays(-14))) {
-            logger "Using alternate local URLdata.json ($($netDataObject.altJSON)) from $lastWrite `n"
-            getJSON $netDataObject
-        } else {
-            logger "$($netDataObject.localJSON) (alternate location) is stale, downloading new version from github"
-            getJSON $netDataObject -downloadFromGithub
-        }
-    # Otherwise download github to localJSON if writable, alternate otherwise
-    } else {
-        try {
-            New-Item -Path $netDataObject.localJSON -ItemType File
-            Remove-Item $netDataObject.localJSON -Force
-            logger "$($netDataObject.localJSON) not found, attempting to retrieve from github."
-        } catch {
-            logger "$($netDataObject.localJSON) is not writeable, attempting to use alternate"
+            logger "Using alt URLdata.json (env:temp) from $lastWrite for network testing.`n"
             $netDataObject.localJSON = $netDataObject.altJSON
+            getJSON $netDataObject
+            return
+        } else {
+            logger "Alternate URLdata.json (env:temp) is stale, attempting to retrieve new data."
         }
+    } 
+
+    # if a new copy of URLdata is needed and the provided directory isn't writable (example: NETLOGON for GPO deploys) -> use temp folder
+    $tempPath    = Split-Path -Path $netDataObject.localJSON -Parent
+    $tempAltPath = Split-Path -Path $netDataObject.altJSON -Parent
+    if (isDirWriteable $tempPath) {
+        logger "Downloading fresh copy to $($netDataObject.localJSON)"
         getJSON $netDataObject -downloadFromGithub
+    } elseif (isDirWriteable $tempAltPath) {
+        logger "$($netDataObject.localJSON) is not writeable, downloading fresh copy to $($netDataObject.altJSON)"
+        $netDataObject.localJSON = $($netDataObject.altJSON)
+        getJSON $netDataObject -downloadFromGithub
+    }  else {
+        logger "WARNING: Unable to find a writeable directory. Provide a user-writeable common directory using the hard coded variable"
+        logger "'alternateLocalJSONFile' (in user modified variables section towards the top of this script, roughly line 73)"
+        logger "Exiting..."
+        copyLogAndExit -throwError "Unable to find a writeable directory for URLdata.json - $($netDataObject.localJSON) and env:temp"
     }
 }
 
@@ -1163,12 +1198,20 @@ function logInfo {
     getNetworkAdapterInfo
     
     # Checking connectivity to Huntress servers 
-    getLocalJSON $netDataObject
-    tcpTest $netDataObject
-    certTest $netDataObject
-    if ($netDataObject.countFails -gt 0) {
-        $errorText = "[FAILED to connect to all Huntress services, aborting deploy! Read the errors above for more info.]"
-        copyLogAndExit $errorText
+    if ($nonettest) {
+        logger "==============================================================="
+        logger "Alert: Network test has been aborted via user-passed parameter."
+        logger "The Huntress agent may not work as intended if the network requirements aren't met:"
+        logger "https://support.huntress.io/hc/en-us/articles/4411751045267-Network-Connectivity-and-Troubleshooting-Errors-Caused-by-Firewalls"
+        logger "==============================================================================================================================="
+    } else {
+        getLocalJSON $netDataObject
+        tcpTest $netDataObject
+        certTest $netDataObject
+        if ($netDataObject.countFails -gt 0) {
+            $errorText = "[FAILED to connect to all Huntress services, aborting deploy! Read the errors above for more info.]"
+            copyLogAndExit $errorText
+        }
     }
 }
 
