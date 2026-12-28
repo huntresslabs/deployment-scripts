@@ -1198,7 +1198,13 @@ function logInfo {
     getNetworkAdapterInfo
     
     # Checking connectivity to Huntress servers 
-    if ( ! $nonettest) {
+    if ($nonettest) {
+        logger "==============================================================="
+        logger "Alert: Network test has been aborted via user-passed parameter."
+        logger "The Huntress agent may not work as intended if the network requirements aren't met:"
+        logger "https://support.huntress.io/hc/en-us/articles/4411751045267-Network-Connectivity-and-Troubleshooting-Errors-Caused-by-Firewalls"
+        logger "==============================================================================================================================="
+    } else {
         getLocalJSON $netDataObject
         tcpTest $netDataObject
         certTest $netDataObject
@@ -1206,12 +1212,6 @@ function logInfo {
             $errorText = "[FAILED to connect to all Huntress services, aborting deploy! Read the errors above for more info.]"
             copyLogAndExit $errorText
         }
-    } else {
-        logger "==============================================================="
-        logger "Alert: Network test has been aborted via user-passed parameter."
-        logger "The Huntress agent may not work as intended if the network requirements aren't met:"
-        logger "https://support.huntress.io/hc/en-us/articles/4411751045267-Network-Connectivity-and-Troubleshooting-Errors-Caused-by-Firewalls"
-        logger "==============================================================================================================================="
     }
 }
 
